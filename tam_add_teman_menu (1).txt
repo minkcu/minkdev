@@ -1,0 +1,1382 @@
+--[[
+    ESP + AIMBOT (mentahan, versi anti-crash)
+    - ESP memakai GUI biasa (TANPA library Drawing), jadi aman di Xeno.
+    - ESP hanya digambar untuk MaxVisible target terdekat (hemat resource).
+    Semua pengaturan ada di tabel Config di bawah.
+    Bisa diubah saat jalan: _G.ESPAimbotConfig.Aimbot.FOV = 200
+
+    Kontrol default:
+      Tahan klik kanan  = aimbot
+      RightShift        = buka/tutup MENU (menu tidak muncul otomatis)
+                          atau klik tombol kecil "MENU" di tengah atas layar
+      Semua fitur MATI saat pertama execute -> nyalakan lewat menu
+      K                 = tambah/hapus friend (player yang di-lock / paling dekat crosshair)
+      Insert            = aimbot ON/OFF
+      Home              = ESP ON/OFF
+      End               = unload (hapus semua)
+]]
+
+local Config = {
+    Debug      = true,       -- true = cetak tahap start di console + tulis log ke file ESPAimbot_log.txt
+    Stage      = 5,          -- MODE CARI CRASH: 1 = hanya print | 2 = + GUI kosong | 3 = + scan target
+                             --                  4 = + ESP | 5 = + aimbot (normal)
+    GuiParent  = "auto",     -- "auto" | "playergui" | "coregui"  (coba "playergui" kalau crash di "auto")
+    MaxTracked = 1500,       -- batas jumlah target yang dipantau
+
+    Friends = {
+        UseRobloxFriends = true,   -- teman Roblox kamu otomatis dianggap friend
+        Names = {                  -- daftar manual (Name atau DisplayName, huruf besar/kecil bebas)
+            -- "NamaTeman1",
+            -- "NamaTeman2",
+        },
+        ExcludeFromAim = true,     -- aimbot TIDAK membidik friend
+        ESPMode = "Color",         -- "Color" = friend diberi warna biru | "Hide" = disembunyikan | "Normal" = sama seperti lain
+    },
+
+    Folders = {
+        Live     = "Live",       -- folder isi player + AI di Workspace
+        Vehicles = "Vehicles",   -- folder isi kendaraan di Workspace
+    },
+
+    ESP = {
+        Enabled      = false,    -- OFF dulu, nyalakan lewat menu
+        MaxDistance  = 1500,
+        MaxVisible   = 40,       -- jumlah maksimum ESP yang digambar (yang terdekat). Turunkan kalau lag
+        ShowPlayers  = true,
+        ShowAI       = true,
+        ShowVehicles = true,
+        ShowHealth   = true,
+        ShowText     = true,
+        TextSize     = 14,
+        HideDead     = true,
+        LiveBoxSize  = Vector3.new(4, 5.5, 2),  -- ukuran box player/AI (studs)
+        Colors = {
+            Player  = Color3.fromRGB(0, 255, 100),
+            AI      = Color3.fromRGB(255, 60, 60),
+            Vehicle = Color3.fromRGB(0, 200, 255),
+            Friend  = Color3.fromRGB(80, 160, 255),
+            Locked  = Color3.fromRGB(255, 255, 0),  -- warna box target yang sedang di-lock
+            Outline = Color3.fromRGB(0, 0, 0),
+            FOV     = Color3.fromRGB(255, 255, 255),
+            FOVHeld = Color3.fromRGB(0, 255, 100),
+        },
+    },
+
+    Aimbot = {
+        Enabled        = false,  -- OFF dulu, nyalakan lewat menu
+        HoldKey        = Enum.UserInputType.MouseButton2,  -- bisa juga Enum.KeyCode.E, dll
+        FOV            = 120,        -- radius lingkaran FOV (pixel), hanya untuk MENCARI target baru
+        ShowFOV        = true,
+        Smoothness     = 3,          -- 1 = snap, makin besar makin halus. Disarankan >= 3
+        Sensitivity    = 1,          -- pengali gerakan mouse. Kalau aim goyang/overshoot, turunkan (mis. 0.6)
+        MaxStepPixels  = 150,        -- batas gerakan mouse per frame
+        AimPart        = "Head",     -- "Head", "Neck", "HumanoidRootPart", "Torso", dll
+        TargetPlayers  = true,
+        TargetAI       = true,
+        MaxAimDistance = 800,        -- jarak maksimum untuk MENCARI target baru
+
+        -- Setelah target ke-lock, lock TIDAK dilepas walau target keluar FOV / keluar layar.
+        -- Lock baru lepas kalau target mati, hilang, atau lebih jauh dari LockBreakDistance.
+        StickyLock        = true,
+        LockBreakDistance = 2000,
+
+        Prediction = {
+            Enabled         = true,
+            LeadTime        = 0.12,  -- detik: bidik ke posisi target sekian detik ke depan
+            ProjectileSpeed = 0,     -- studs/detik. Kalau > 0, lead = jarak / kecepatan peluru
+            MaxLead         = 0.6,
+            MinSpeed        = 1,
+        },
+    },
+
+    Camera = {
+        OverrideFOV = false,     -- true = paksa FOV kamera (POV) ke nilai di bawah
+        FOV         = 70,
+    },
+
+    UI = {
+        Enabled     = true,      -- true = menu dibuat (tapi tersembunyi sampai dibuka)
+        OpenOnStart = false,     -- false = menu TIDAK langsung muncul saat execute
+        ShowButton  = true,      -- tombol kecil "MENU" di tengah atas layar untuk membuka menu
+    },
+
+    Keys = {
+        ToggleMenu = Enum.KeyCode.RightShift,  -- buka/tutup menu
+        ToggleFriend = Enum.KeyCode.K,        -- tambah/hapus friend: player yang sedang di-lock / paling dekat crosshair
+        ToggleAimbot = Enum.KeyCode.Insert,
+        ToggleESP    = Enum.KeyCode.Home,
+        Unload       = Enum.KeyCode.End,
+    },
+}
+
+local function getEnv()
+    local ok, e = pcall(function() return getgenv() end)
+    if ok and type(e) == "table" then return e end
+    return _G
+end
+local ENV = getEnv()
+ENV.ESPAimbotConfig = Config
+
+if ENV.ESPAimbot_Unload then pcall(ENV.ESPAimbot_Unload) end
+
+local function dbg(msg)
+    if not Config.Debug then return end
+    print("[ESPAimbot] " .. msg)
+    -- log ke file: tetap ada walau Roblox tertutup (cek folder workspace executor)
+    if type(writefile) == "function" then
+        pcall(writefile, "ESPAimbot_log.txt", msg)
+    end
+end
+
+-- Seluruh isi script dijalankan di dalam main(), TERTUNDA 0.5 detik setelah execute,
+-- supaya eksekusi awal selesai cepat dan tidak menahan game.
+local function main()
+dbg("tahap 1: mulai (Stage=" .. tostring(Config.Stage) .. ")")
+if Config.Stage <= 1 then dbg("Stage 1 selesai: tidak ada yang dibuat") return end
+if not game:IsLoaded() then game.Loaded:Wait() end
+
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local localPlayer = Players.LocalPlayer
+local camera = Workspace.CurrentCamera or Workspace:WaitForChild("Camera")
+
+local ESP, AIM, KEYS, CAM, FR = Config.ESP, Config.Aimbot, Config.Keys, Config.Camera, Config.Friends
+
+local connections = {}
+local trackedTargets = {}
+local stickyTarget = nil
+
+local function connect(signal, fn)
+    local c = signal:Connect(fn)
+    table.insert(connections, c)
+    return c
+end
+
+local function new(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props or {}) do o[k] = v end
+    if parent then o.Parent = parent end
+    return o
+end
+
+------------------------------------------------------------------
+-- GUI root
+------------------------------------------------------------------
+local function getGuiParent()
+    local mode = Config.GuiParent
+    if mode == "playergui" then return localPlayer:WaitForChild("PlayerGui") end
+    if mode == "coregui" then return game:GetService("CoreGui") end
+    local ok, ui = pcall(function() return gethui and gethui() end)
+    if ok and ui then return ui end
+    return localPlayer:WaitForChild("PlayerGui")
+end
+
+local espGui = new("ScreenGui", {
+    Name = "ESPAimbotGui",
+    ResetOnSpawn = false,
+    IgnoreGuiInset = true,
+    DisplayOrder = 999999,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,  -- isi menu selalu di atas induknya
+})
+espGui.Parent = getGuiParent()
+dbg("tahap 2: GUI dibuat")
+if Config.Stage <= 2 then dbg("Stage 2 selesai: GUI kosong saja") return end
+
+-- Lingkaran FOV
+local fovFrame = new("Frame", {
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    Position = UDim2.new(0.5, 0, 0.5, 0),
+    Size = UDim2.fromOffset(AIM.FOV * 2, AIM.FOV * 2),
+    Visible = false,
+}, espGui)
+new("UICorner", {CornerRadius = UDim.new(1, 0)}, fovFrame)
+local fovStroke = new("UIStroke", {Color = ESP.Colors.FOV, Thickness = 1.5}, fovFrame)
+
+------------------------------------------------------------------
+-- Visual per target (dibuat hanya saat dibutuhkan)
+------------------------------------------------------------------
+local function createVisual(color)
+    local holder = new("Frame", {
+        BackgroundTransparency = 1, BorderSizePixel = 0,
+        Size = UDim2.fromOffset(0, 0), Visible = false,
+    }, espGui)
+
+    local outline = new("Frame", {BackgroundTransparency = 1, BorderSizePixel = 0}, holder)
+    new("UIStroke", {Color = ESP.Colors.Outline, Thickness = 3.5}, outline)
+
+    local box = new("Frame", {BackgroundTransparency = 1, BorderSizePixel = 0, ZIndex = 2}, holder)
+    local stroke = new("UIStroke", {Color = color, Thickness = 1.5}, box)
+
+    local hpBg = new("Frame", {
+        BackgroundColor3 = Color3.fromRGB(20, 20, 20), BackgroundTransparency = 0.3,
+        BorderSizePixel = 0, Visible = false,
+    }, holder)
+    local hpFill = new("Frame", {
+        BorderSizePixel = 0, AnchorPoint = Vector2.new(0, 1),
+        Position = UDim2.new(0, 0, 1, 0), Size = UDim2.new(1, 0, 1, 0),
+    }, hpBg)
+
+    local text = new("TextLabel", {
+        BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 1),
+        Size = UDim2.fromOffset(260, 16), Font = Enum.Font.GothamBold,
+        TextSize = ESP.TextSize, TextColor3 = color, TextStrokeTransparency = 0,
+        Visible = false,
+    }, holder)
+
+    return {holder = holder, outline = outline, box = box, stroke = stroke,
+            hpBg = hpBg, hpFill = hpFill, text = text}
+end
+
+local function destroyVisual(data)
+    if data.vis then
+        pcall(function() data.vis.holder:Destroy() end)
+        data.vis = nil
+    end
+end
+
+local function hideVisual(data)
+    local vis = data.vis
+    if not vis then return end
+    vis.holder.Visible = false
+    -- bebaskan GUI kalau sudah lama tidak ditampilkan
+    if os.clock() - (data.lastShown or 0) > 5 then destroyVisual(data) end
+end
+
+------------------------------------------------------------------
+-- Register / destroy target (ringan: belum ada GUI sama sekali)
+------------------------------------------------------------------
+------------------------------------------------------------------
+-- Friend list (aimbot tidak membidik friend)
+------------------------------------------------------------------
+local friendSet = {}
+local friendCache = {}   -- UserId -> true/false (hasil IsFriendsWith)
+for _, name in ipairs(FR.Names or {}) do
+    friendSet[string.lower(tostring(name))] = true
+end
+
+local function notify(text)
+    print("[ESPAimbot] " .. text)
+    local ok, lbl = pcall(function()
+        local l = new("TextLabel", {
+            BackgroundColor3 = Color3.fromRGB(15, 15, 20), BackgroundTransparency = 0.2,
+            BorderSizePixel = 0, AnchorPoint = Vector2.new(0.5, 0),
+            Position = UDim2.new(0.5, 0, 0, 60), Size = UDim2.fromOffset(300, 26),
+            Text = text, TextColor3 = Color3.fromRGB(0, 255, 255),
+            Font = Enum.Font.GothamBold, TextSize = 13, ZIndex = 60,
+        }, espGui)
+        new("UICorner", {CornerRadius = UDim.new(0, 6)}, l)
+        return l
+    end)
+    if ok and lbl then
+        task.delay(2, function() pcall(function() lbl:Destroy() end) end)
+    end
+end
+
+local function isFriend(data)
+    if not data.isPlayer then return false end
+    if data.robloxFriend and FR.UseRobloxFriends then return true end
+    return (data.nameKey and friendSet[data.nameKey])
+        or (data.displayKey and friendSet[data.displayKey]) or false
+end
+
+-- API runtime: getgenv().ESPAimbotFriends.add("Nama") / .remove("Nama") / .list()
+ENV.ESPAimbotFriends = {
+    add = function(name) friendSet[string.lower(tostring(name))] = true end,
+    remove = function(name) friendSet[string.lower(tostring(name))] = nil end,
+    list = function()
+        local out = {}
+        for k in pairs(friendSet) do out[#out + 1] = k end
+        return out
+    end,
+}
+
+local trackedCount = 0
+
+local function destroyTarget(target)
+    local data = trackedTargets[target]
+    if not data then return end
+    destroyVisual(data)
+    trackedTargets[target] = nil
+    trackedCount = trackedCount - 1
+end
+
+local function getTargetRootAndHalfSize(target, category)
+    local rootPart, size
+    if target:IsA("Model") then
+        rootPart = target.PrimaryPart or target:FindFirstChild("HumanoidRootPart") or target:FindFirstChildWhichIsA("BasePart")
+        size = (category == "Live") and ESP.LiveBoxSize or target:GetExtentsSize()
+    elseif target:IsA("BasePart") then
+        rootPart = target
+        size = target.Size
+    end
+    if not rootPart or not size then return nil, nil end
+    local halfSize = Vector3.new(
+        math.min(size.X, 14) / 2,
+        math.min(size.Y, 10) / 2,
+        math.min(size.Z, 14) / 2
+    )
+    return rootPart, halfSize
+end
+
+-- Baca HP langsung saat dibutuhkan (tanpa koneksi event per target)
+local function refreshHealth(data)
+    local hp, maxHp
+    if data.humanoid then
+        if data.humanoid.Parent then
+            hp, maxHp = data.humanoid.Health, data.humanoid.MaxHealth
+        end
+    elseif data.healthObj then
+        if data.healthObj.Parent then
+            hp = data.healthObj.Value
+            local m = data.maxHealthObj
+            maxHp = (m and m.Parent and m.Value > 0) and m.Value or 100
+        end
+    elseif data.useAttr then
+        local a = data.target:GetAttribute("Health")
+        if a ~= nil then
+            hp = a
+            maxHp = data.target:GetAttribute("MaxHealth") or 100
+        end
+    end
+    if hp and maxHp and maxHp > 0 then
+        local ratio = hp / maxHp
+        if ratio ~= ratio then ratio = 1 end  -- NaN (mis. HP dan MaxHealth = math.huge)
+        ratio = math.clamp(ratio, 0, 1)
+        data.hpRatio = ratio
+        data.hpColor = Color3.fromHSV(ratio * 0.33, 1, 1)
+    else
+        data.hpRatio = nil
+    end
+end
+
+local function registerTarget(target, category)
+    if trackedTargets[target] then return end
+    if trackedCount >= Config.MaxTracked then return end
+    if not (target:IsA("Model") or target:IsA("BasePart")) then return end
+    if localPlayer.Character and target == localPlayer.Character then return end
+
+    local rootPart, halfSize = getTargetRootAndHalfSize(target, category)
+    if not rootPart then return end
+
+    local color, tagPrefix = ESP.Colors.Vehicle, "[Vehicle]"
+    local isPlayer, isAI = false, false
+    local playerObj = nil
+    if category == "Live" then
+        playerObj = Players:FindFirstChild(target.Name)
+        if playerObj and playerObj:IsA("Player") then
+            color, tagPrefix, isPlayer = ESP.Colors.Player, "[Player]", true
+        else
+            playerObj = nil
+            color, tagPrefix, isAI = ESP.Colors.AI, "[AI]", true
+        end
+    end
+
+    local data = {
+        target = target,
+        rootPart = rootPart, halfSize = halfSize,
+        tagPrefix = tagPrefix, targetName = target.Name,
+        category = category, isPlayer = isPlayer, isAI = isAI,
+        hpRatio = nil, hpColor = Color3.fromRGB(0, 255, 100),
+        humanoid = nil, healthObj = nil, maxHealthObj = nil, useAttr = false,
+        prevPos = nil, velocity = Vector3.zero,
+        baseColor = color, vis = nil, lastShown = 0,
+        player = playerObj, robloxFriend = false,
+        nameKey = playerObj and string.lower(playerObj.Name) or nil,
+        displayKey = playerObj and string.lower(playerObj.DisplayName) or nil,
+    }
+
+    data.humanoid = target:FindFirstChildOfClass("Humanoid")
+    if not data.humanoid then
+        local h = target:FindFirstChild("Health")
+        if h and (h:IsA("NumberValue") or h:IsA("IntValue")) then
+            data.healthObj = h
+            data.maxHealthObj = target:FindFirstChild("MaxHealth")
+        elseif target:GetAttribute("Health") ~= nil then
+            data.useAttr = true
+        end
+    end
+    refreshHealth(data)
+
+    trackedTargets[target] = data
+    trackedCount = trackedCount + 1
+
+    -- status teman Roblox dicek di thread terpisah (IsFriendsWith butuh jaringan)
+    if isPlayer and playerObj and FR.UseRobloxFriends then
+        local uid = playerObj.UserId
+        if friendCache[uid] ~= nil then
+            data.robloxFriend = friendCache[uid]
+        else
+            task.spawn(function()
+                local ok, res = pcall(function() return localPlayer:IsFriendsWith(uid) end)
+                local v = (ok and res == true) or false
+                friendCache[uid] = v
+                data.robloxFriend = v
+            end)
+        end
+    end
+end
+
+local function waitFolder(name, timeout)
+    local f = Workspace:FindFirstChild(name)
+    local waited = 0
+    while not f and waited < timeout do
+        task.wait(0.5)
+        waited = waited + 0.5
+        f = Workspace:FindFirstChild(name)
+    end
+    return f
+end
+
+local function scanAndWatch(folderName, category)
+    local folder = waitFolder(folderName, 5)
+    if not folder then
+        warn("[ESPAimbot] Folder Workspace." .. tostring(folderName) .. " tidak ditemukan, dilewati.")
+        return
+    end
+    connect(folder.ChildAdded, function(newItem)
+        task.wait(0.1)
+        registerTarget(newItem, category)
+    end)
+    -- daftar bertahap supaya tidak ada lonjakan
+    for i, item in ipairs(folder:GetChildren()) do
+        registerTarget(item, category)
+        if i % 25 == 0 then
+            dbg("scan " .. folderName .. " " .. tostring(i))
+            task.wait()
+        end
+    end
+    dbg("scan " .. folderName .. " selesai, total dipantau: " .. tostring(trackedCount))
+end
+
+------------------------------------------------------------------
+-- ESP: gambar
+------------------------------------------------------------------
+local function getScreenBoundingBox(cf, halfSize)
+    local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
+    local anyOnScreen = false
+    local hx, hy, hz = halfSize.X, halfSize.Y, halfSize.Z
+    for x = -1, 1, 2 do
+        for y = -1, 1, 2 do
+            for z = -1, 1, 2 do
+                local worldCorner = cf * Vector3.new(x * hx, y * hy, z * hz)
+                local screenPos, onScreen = camera:WorldToViewportPoint(worldCorner)
+                if screenPos.Z > 0 then
+                    if onScreen then anyOnScreen = true end
+                    if screenPos.X < minX then minX = screenPos.X end
+                    if screenPos.Y < minY then minY = screenPos.Y end
+                    if screenPos.X > maxX then maxX = screenPos.X end
+                    if screenPos.Y > maxY then maxY = screenPos.Y end
+                end
+            end
+        end
+    end
+    if not anyOnScreen or minX >= maxX or minY >= maxY then return nil end
+    return Vector2.new(minX, minY), Vector2.new(maxX - minX, maxY - minY)
+end
+
+local function drawTarget(target, data, dist)
+    local topLeft, boxSize = getScreenBoundingBox(data.rootPart.CFrame, data.halfSize)
+    if not topLeft or topLeft.X ~= topLeft.X or topLeft.Y ~= topLeft.Y
+        or boxSize.X ~= boxSize.X or boxSize.Y ~= boxSize.Y then
+        hideVisual(data)
+        return
+    end
+
+    local vis = data.vis
+    if not vis then
+        vis = createVisual(data.baseColor)
+        data.vis = vis
+    end
+    data.lastShown = os.clock()
+    vis.holder.Visible = true
+
+    local w = math.clamp(boxSize.X, 2, 4000)
+    local h = math.clamp(boxSize.Y, 2, 4000)
+    local pos = UDim2.fromOffset(topLeft.X, topLeft.Y)
+    local size = UDim2.fromOffset(w, h)
+    vis.outline.Position = pos
+    vis.outline.Size = size
+    vis.box.Position = pos
+    vis.box.Size = size
+
+    local color, tag = data.baseColor, data.tagPrefix
+    if FR.ESPMode == "Color" and isFriend(data) then
+        color, tag = ESP.Colors.Friend, "[Friend]"
+    end
+
+    if stickyTarget == target then
+        vis.stroke.Color = ESP.Colors.Locked
+        vis.stroke.Thickness = 2.5
+    else
+        vis.stroke.Color = color
+        vis.stroke.Thickness = 1.5
+    end
+
+    if ESP.ShowHealth and data.hpRatio then
+        local barW = 3
+        local fillH = h * data.hpRatio
+        vis.hpBg.Visible = true
+        vis.hpBg.Position = UDim2.fromOffset(topLeft.X - barW - 4, topLeft.Y)
+        vis.hpBg.Size = UDim2.fromOffset(barW, h)
+        vis.hpFill.BackgroundColor3 = data.hpColor
+        vis.hpFill.Size = UDim2.new(1, 0, data.hpRatio, 0)
+    else
+        vis.hpBg.Visible = false
+    end
+
+    if ESP.ShowText then
+        vis.text.Visible = true
+        vis.text.TextSize = ESP.TextSize
+        vis.text.TextColor3 = color
+        vis.text.Text = string.format("%s %s (%.0fm)", tag, data.targetName, dist)
+        vis.text.Position = UDim2.fromOffset(topLeft.X + w / 2, topLeft.Y - 2)
+    else
+        vis.text.Visible = false
+    end
+end
+
+local function passesFilters(target, data, refPos, myChar)
+    local rootPart = data.rootPart
+    if not rootPart or not rootPart.Parent then return nil end
+    if not ESP.Enabled then return nil end
+    if data.isPlayer and not ESP.ShowPlayers then return nil end
+    if data.isAI and not ESP.ShowAI then return nil end
+    if data.category == "Vehicles" and not ESP.ShowVehicles then return nil end
+    if myChar and target == myChar then return nil end
+    if FR.ESPMode == "Hide" and isFriend(data) then return nil end
+    local dist = (refPos - rootPart.Position).Magnitude
+    if dist ~= dist or dist > ESP.MaxDistance then return nil end
+    refreshHealth(data)
+    if ESP.HideDead and data.hpRatio ~= nil and data.hpRatio <= 0 then return nil end
+    return dist
+end
+
+local function updateESP(refPos)
+    local myChar = localPlayer.Character
+    local candidates = {}
+
+    for target, data in pairs(trackedTargets) do
+        if not target.Parent or not data.rootPart or not data.rootPart.Parent then
+            destroyTarget(target)
+        else
+            local dist = passesFilters(target, data, refPos, myChar)
+            if dist then
+                candidates[#candidates + 1] = {target = target, data = data, dist = dist}
+            else
+                hideVisual(data)
+            end
+        end
+    end
+
+    table.sort(candidates, function(a, b) return a.dist < b.dist end)
+
+    for i, c in ipairs(candidates) do
+        if i <= ESP.MaxVisible then
+            drawTarget(c.target, c.data, c.dist)
+        else
+            hideVisual(c.data)
+        end
+    end
+end
+
+------------------------------------------------------------------
+-- AIMBOT
+------------------------------------------------------------------
+local function refPosition()
+    local char = localPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    return hrp and hrp.Position or camera.CFrame.Position
+end
+
+local function isHeld()
+    local k = AIM.HoldKey
+    if typeof(k) ~= "EnumItem" then return false end
+    if UserInputService:GetFocusedTextBox() then return false end
+    if k.EnumType == Enum.KeyCode then
+        return UserInputService:IsKeyDown(k)
+    end
+    return UserInputService:IsMouseButtonPressed(k)
+end
+
+local function getAimPart(target)
+    if not target or not target.Parent then return nil end
+    if target:IsA("Model") then
+        -- "Neck" di Roblox adalah Motor6D (bukan part), jadi dipetakan ke Head
+        -- lalu titik bidik digeser ke leher oleh aimPoint()
+        local part = target:FindFirstChild(AIM.AimPart)
+        if not (part and part:IsA("BasePart")) then
+            part = target:FindFirstChild("Head")
+                or target:FindFirstChild("HumanoidRootPart") or target.PrimaryPart
+        end
+        if part and part:IsA("BasePart") then return part end
+    elseif target:IsA("BasePart") then
+        return target
+    end
+    return nil
+end
+
+-- Titik bidik: kalau AimPart = "Neck", bidik pangkal kepala (posisi leher)
+local function aimPoint(part)
+    if AIM.AimPart == "Neck" and part.Name == "Head" then
+        return part.CFrame:PointToWorldSpace(Vector3.new(0, -part.Size.Y * 0.5, 0))
+    end
+    return part.Position
+end
+
+local function isValidAimTarget(target)
+    if not target or not target.Parent then return false end
+    local data = trackedTargets[target]
+    if not data or data.category ~= "Live" then return false end
+    if data.isPlayer and not AIM.TargetPlayers then return false end
+    if data.isAI and not AIM.TargetAI then return false end
+    if FR.ExcludeFromAim and isFriend(data) then return false end
+    refreshHealth(data)
+    if data.hpRatio ~= nil and data.hpRatio <= 0 then return false end
+    if localPlayer.Character and target == localPlayer.Character then return false end
+    return getAimPart(target) ~= nil
+end
+
+local function screenDist(screenPos)
+    local vp = camera.ViewportSize
+    return (Vector2.new(screenPos.X, screenPos.Y) - Vector2.new(vp.X / 2, vp.Y / 2)).Magnitude
+end
+
+-- Player paling dekat crosshair (dalam FOV), tanpa melihat status friend
+local function findCrosshairPlayer()
+    local best, bestD = nil, math.huge
+    for target, data in pairs(trackedTargets) do
+        if data.isPlayer and data.player then
+            local part = getAimPart(target)
+            if part then
+                local sp, onScreen = camera:WorldToViewportPoint(part.Position)
+                if sp.Z > 0 and onScreen then
+                    local d = screenDist(sp)
+                    if d < bestD and d <= AIM.FOV then
+                        bestD, best = d, data.player
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function toggleFriend(plr)
+    local key = string.lower(plr.Name)
+    if friendSet[key] then
+        friendSet[key] = nil
+        notify("Friend dihapus: " .. plr.Name)
+    else
+        friendSet[key] = true
+        notify("Friend ditambah: " .. plr.Name)
+    end
+end
+
+local function isLockStillValid(target, part)
+    if not isValidAimTarget(target) then return false end
+    local d = (aimPoint(part) - refPosition()).Magnitude
+    if AIM.StickyLock then
+        return d <= AIM.LockBreakDistance
+    end
+    if d > AIM.MaxAimDistance then return false end
+    local sp, onScreen = camera:WorldToViewportPoint(aimPoint(part))
+    return sp.Z > 0 and onScreen and screenDist(sp) <= AIM.FOV
+end
+
+local function findNewTarget()
+    local refPos = refPosition()
+    local bestTarget, bestPart, bestScore = nil, nil, math.huge
+    for target in pairs(trackedTargets) do
+        if isValidAimTarget(target) then
+            local part = getAimPart(target)
+            if part and (aimPoint(part) - refPos).Magnitude <= AIM.MaxAimDistance then
+                local sp, onScreen = camera:WorldToViewportPoint(aimPoint(part))
+                if sp.Z > 0 and onScreen then
+                    local d = screenDist(sp)
+                    if d <= AIM.FOV and d < bestScore then
+                        bestScore, bestTarget, bestPart = d, target, part
+                    end
+                end
+            end
+        end
+    end
+    return bestTarget, bestPart
+end
+
+local function updateVelocity(data, currentPos, dt)
+    if not data.prevPos or dt <= 0 or dt > 0.1 then
+        data.prevPos = currentPos
+        return
+    end
+    local newVel = (currentPos - data.prevPos) / dt
+    local m = newVel.Magnitude
+    if m ~= m or m > 500 then  -- NaN atau teleport: abaikan
+        data.prevPos = currentPos
+        return
+    end
+    data.velocity = data.velocity:Lerp(newVel, 0.6)
+    data.prevPos = currentPos
+end
+
+local function getPredictedPosition(data, part, dist)
+    local pos = aimPoint(part)
+    local P = AIM.Prediction
+    if not P.Enabled then return pos end
+    local vel = data.velocity or Vector3.zero
+    if vel.Magnitude < P.MinSpeed then return pos end
+    local lead = (P.ProjectileSpeed > 0) and (dist / P.ProjectileSpeed) or P.LeadTime
+    local off = vel * math.clamp(lead, 0, P.MaxLead)
+    local om = off.Magnitude
+    if om ~= om then return pos end
+    if om > 30 then off = off.Unit * 30 end  -- batas 30 studs supaya aim tidak melompat jauh
+    return pos + off
+end
+
+local function yawPitch(cf)
+    local lv = cf.LookVector
+    return math.atan2(-lv.X, -lv.Z), math.asin(math.clamp(lv.Y, -1, 1))
+end
+
+local function applyAimStep(targetPart, data)
+    local camCF = camera.CFrame
+    local camPos = camCF.Position
+    local dist = (aimPoint(targetPart) - camPos).Magnitude
+    local targetPos = getPredictedPosition(data, targetPart, dist)
+
+    local dir = targetPos - camPos
+    local dm = dir.Magnitude
+    if dm ~= dm or dm == math.huge or dm < 0.001 then return end
+    local aimCF = CFrame.lookAt(camPos, camPos + dir.Unit)
+    local alpha = math.clamp(1 / math.max(1, AIM.Smoothness), 0, 1)
+
+    if type(mousemoverel) ~= "function" then
+        camera.CFrame = camCF:Lerp(aimCF, alpha)
+        return
+    end
+
+    local curYaw, curPitch = yawPitch(camCF)
+    local aimYaw, aimPitch = yawPitch(aimCF)
+
+    local dYaw = aimYaw - curYaw
+    dYaw = math.atan2(math.sin(dYaw), math.cos(dYaw))
+    local dPitch = aimPitch - curPitch
+
+    local stepYaw, stepPitch = dYaw * alpha, dPitch * alpha
+
+    local vp = camera.ViewportSize
+    local fov = camera.FieldOfView
+    local degPerPixelPitch = fov / vp.Y
+    local aspect = vp.X / vp.Y
+    local hFovDeg = 2 * math.deg(math.atan(math.tan(math.rad(fov) / 2) * aspect))
+    local degPerPixelYaw = hFovDeg / vp.X
+
+    local dx = -math.deg(stepYaw) / math.max(0.0001, degPerPixelYaw) * AIM.Sensitivity
+    local dy = -math.deg(stepPitch) / math.max(0.0001, degPerPixelPitch) * AIM.Sensitivity
+
+    local maxStep = AIM.MaxStepPixels
+    if dx ~= dx or dy ~= dy then return end
+    mousemoverel(math.clamp(dx, -maxStep, maxStep), math.clamp(dy, -maxStep, maxStep))
+end
+
+local function updateAimbot()
+    local held = AIM.Enabled and isHeld()
+
+    fovFrame.Visible = AIM.Enabled and AIM.ShowFOV
+    fovFrame.Size = UDim2.fromOffset(AIM.FOV * 2, AIM.FOV * 2)
+    fovStroke.Color = held and ESP.Colors.FOVHeld or ESP.Colors.FOV
+
+    if not held then
+        stickyTarget = nil
+        return
+    end
+
+    if stickyTarget then
+        local data = trackedTargets[stickyTarget]
+        local part = getAimPart(stickyTarget)
+        if data and part and isLockStillValid(stickyTarget, part) then
+            applyAimStep(part, data)
+            return
+        end
+        stickyTarget = nil
+    end
+
+    local newTarget, newPart = findNewTarget()
+    if newTarget and newPart then
+        stickyTarget = newTarget
+        applyAimStep(newPart, trackedTargets[newTarget])
+    end
+end
+
+------------------------------------------------------------------
+-- MENU: sidebar + tab + saklar on/off (TIDAK muncul otomatis)
+------------------------------------------------------------------
+local origFOV = camera.FieldOfView
+local camOverridden = false
+
+local function buildMenu()
+local TweenService = game:GetService("TweenService")
+
+local C = {
+    bg     = Color3.fromRGB(13, 13, 17),
+    panel  = Color3.fromRGB(20, 20, 26),
+    card   = Color3.fromRGB(26, 26, 33),
+    stroke = Color3.fromRGB(42, 42, 52),
+    text   = Color3.fromRGB(225, 225, 232),
+    muted  = Color3.fromRGB(125, 125, 140),
+    accent = Color3.fromRGB(0, 170, 255),
+    off    = Color3.fromRGB(58, 58, 68),
+    danger = Color3.fromRGB(255, 80, 80),
+}
+local W, H = 540, 340
+local SIDE_W, SIDE_MIN, TITLE_H = 132, 40, 36
+
+local uid = 0
+local function nextOrder() uid = uid + 1 return uid end
+local refreshers = {}   -- supaya saklar ikut update kalau diubah lewat hotkey
+
+local function isPointer(input)
+    return input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch
+end
+local function isMove(input)
+    return input.UserInputType == Enum.UserInputType.MouseMovement
+        or input.UserInputType == Enum.UserInputType.Touch
+end
+
+------------------------------------------------------------------
+-- Jendela utama
+------------------------------------------------------------------
+local menu = new("Frame", {
+    Name = "Menu",
+    Size = UDim2.fromOffset(W, H),
+    Position = UDim2.new(0.5, -W / 2, 0.5, -H / 2),
+    BackgroundColor3 = C.bg, BorderSizePixel = 0, Active = true,
+    Visible = Config.UI.OpenOnStart, ZIndex = 50,
+}, espGui)
+new("UICorner", {CornerRadius = UDim.new(0, 8)}, menu)
+new("UIStroke", {Color = C.stroke, Thickness = 1}, menu)
+-- tombol modal (tak terlihat): membebaskan mouse saat menu terbuka (first person)
+new("TextButton", {Size = UDim2.fromOffset(0, 0), BackgroundTransparency = 1, Text = "", Modal = true}, menu)
+
+local titleBar = new("Frame", {
+    Size = UDim2.new(1, 0, 0, TITLE_H), BackgroundColor3 = C.panel,
+    BorderSizePixel = 0, Active = true,
+}, menu)
+new("UICorner", {CornerRadius = UDim.new(0, 8)}, titleBar)
+new("Frame", {
+    Size = UDim2.new(1, 0, 0, 8), Position = UDim2.new(0, 0, 1, -8),
+    BackgroundColor3 = C.panel, BorderSizePixel = 0,
+}, titleBar)
+new("TextLabel", {
+    Size = UDim2.new(1, -60, 0, 18), Position = UDim2.fromOffset(12, 3),
+    BackgroundTransparency = 1, Text = "ESP + Aimbot", TextColor3 = C.text,
+    Font = Enum.Font.GothamBold, TextSize = 13,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, titleBar)
+local menuKeyName = KEYS.ToggleMenu and KEYS.ToggleMenu.Name or "-"
+new("TextLabel", {
+    Size = UDim2.new(1, -60, 0, 12), Position = UDim2.fromOffset(12, 20),
+    BackgroundTransparency = 1, Text = "Tekan [" .. menuKeyName .. "] untuk buka / tutup menu",
+    TextColor3 = C.muted, Font = Enum.Font.Gotham, TextSize = 10,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, titleBar)
+local closeBtn = new("TextButton", {
+    Size = UDim2.fromOffset(24, 24), Position = UDim2.new(1, -32, 0.5, -12),
+    BackgroundTransparency = 1, Text = "x", TextColor3 = C.muted,
+    Font = Enum.Font.GothamBold, TextSize = 14, AutoButtonColor = false,
+}, titleBar)
+
+local body = new("Frame", {
+    Size = UDim2.new(1, 0, 1, -TITLE_H), Position = UDim2.fromOffset(0, TITLE_H),
+    BackgroundTransparency = 1, BorderSizePixel = 0,
+}, menu)
+
+------------------------------------------------------------------
+-- Sidebar + area konten
+------------------------------------------------------------------
+local side = new("Frame", {
+    Position = UDim2.fromOffset(6, 2), Size = UDim2.new(0, SIDE_W, 1, -8),
+    BackgroundColor3 = C.panel, BorderSizePixel = 0,
+}, body)
+new("UICorner", {CornerRadius = UDim.new(0, 6)}, side)
+new("UIListLayout", {Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder}, side)
+new("UIPadding", {
+    PaddingTop = UDim.new(0, 6), PaddingLeft = UDim.new(0, 6),
+    PaddingRight = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6),
+}, side)
+
+local collapseBtn = new("TextButton", {
+    Size = UDim2.new(1, 0, 0, 22), BackgroundTransparency = 1, Text = "< Collapse",
+    TextColor3 = C.muted, Font = Enum.Font.Gotham, TextSize = 11,
+    AutoButtonColor = false, LayoutOrder = 0,
+}, side)
+
+local content = new("Frame", {BackgroundTransparency = 1, BorderSizePixel = 0}, body)
+
+local pages, tabs, tabOrder = {}, {}, {}
+local collapsed = false
+
+local function applySide()
+    local w = collapsed and SIDE_MIN or SIDE_W
+    side.Size = UDim2.new(0, w, 1, -8)
+    content.Position = UDim2.fromOffset(w + 14, 2)
+    content.Size = UDim2.new(1, -(w + 20), 1, -8)
+    collapseBtn.Text = collapsed and ">" or "< Collapse"
+    for _, name in ipairs(tabOrder) do
+        local b = tabs[name]
+        b.Text = collapsed and string.sub(name, 1, 1) or name
+        b.TextXAlignment = collapsed and Enum.TextXAlignment.Center or Enum.TextXAlignment.Left
+    end
+end
+
+local function selectTab(name)
+    for n, page in pairs(pages) do page.Visible = (n == name) end
+    for n, b in pairs(tabs) do
+        local on = (n == name)
+        b.BackgroundTransparency = on and 0 or 1
+        b.TextColor3 = on and C.text or C.muted
+    end
+end
+
+local function makePage(name)
+    local page = new("ScrollingFrame", {
+        Name = name, Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1,
+        BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = C.accent,
+        CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        Visible = false,
+    }, content)
+    new("UIListLayout", {Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder}, page)
+    new("UIPadding", {PaddingRight = UDim.new(0, 8), PaddingBottom = UDim.new(0, 6)}, page)
+    pages[name] = page
+
+    local btn = new("TextButton", {
+        Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = C.card,
+        BackgroundTransparency = 1, BorderSizePixel = 0, Text = name,
+        TextColor3 = C.muted, Font = Enum.Font.GothamMedium, TextSize = 12,
+        TextXAlignment = Enum.TextXAlignment.Left, AutoButtonColor = false,
+        LayoutOrder = nextOrder(),
+    }, side)
+    new("UICorner", {CornerRadius = UDim.new(0, 5)}, btn)
+    new("UIPadding", {PaddingLeft = UDim.new(0, 8)}, btn)
+    btn.MouseButton1Click:Connect(function() selectTab(name) end)
+    tabs[name] = btn
+    table.insert(tabOrder, name)
+    return page
+end
+
+collapseBtn.MouseButton1Click:Connect(function()
+    collapsed = not collapsed
+    applySide()
+end)
+
+------------------------------------------------------------------
+-- Komponen: section (bisa dilipat), toggle, slider, pilihan, tombol
+------------------------------------------------------------------
+local function addSection(page, title)
+    local card = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+        BackgroundColor3 = C.card, BorderSizePixel = 0, LayoutOrder = nextOrder(),
+    }, page)
+    new("UICorner", {CornerRadius = UDim.new(0, 6)}, card)
+    new("UIStroke", {Color = C.stroke, Thickness = 1}, card)
+    new("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder}, card)
+
+    local header = new("TextButton", {
+        Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1, Text = "",
+        AutoButtonColor = false, LayoutOrder = 0,
+    }, card)
+    new("TextLabel", {
+        Size = UDim2.new(1, -40, 1, 0), Position = UDim2.fromOffset(12, 0),
+        BackgroundTransparency = 1, Text = title, TextColor3 = C.text,
+        Font = Enum.Font.GothamBold, TextSize = 13,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, header)
+    local chev = new("TextLabel", {
+        Size = UDim2.fromOffset(20, 30), Position = UDim2.new(1, -28, 0, 0),
+        BackgroundTransparency = 1, Text = "v", TextColor3 = C.muted,
+        Font = Enum.Font.GothamBold, TextSize = 12,
+    }, header)
+
+    local rows = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+        BackgroundTransparency = 1, BorderSizePixel = 0, LayoutOrder = 1,
+    }, card)
+    new("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder}, rows)
+    new("UIPadding", {PaddingBottom = UDim.new(0, 6)}, rows)
+
+    header.MouseButton1Click:Connect(function()
+        rows.Visible = not rows.Visible
+        chev.Text = rows.Visible and "v" or ">"
+    end)
+    return rows
+end
+
+local function addToggle(parent, name, get, set)
+    local row = new("TextButton", {
+        Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1, Text = "",
+        AutoButtonColor = false, LayoutOrder = nextOrder(),
+    }, parent)
+    new("TextLabel", {
+        Size = UDim2.new(1, -70, 1, 0), Position = UDim2.fromOffset(12, 0),
+        BackgroundTransparency = 1, Text = name, TextColor3 = C.text,
+        Font = Enum.Font.Gotham, TextSize = 12,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, row)
+    local on0 = get() and true or false
+    local track = new("Frame", {
+        Size = UDim2.fromOffset(34, 18), Position = UDim2.new(1, -46, 0.5, -9),
+        BackgroundColor3 = on0 and C.accent or C.off, BorderSizePixel = 0,
+    }, row)
+    new("UICorner", {CornerRadius = UDim.new(1, 0)}, track)
+    local knob = new("Frame", {
+        Size = UDim2.fromOffset(14, 14),
+        Position = on0 and UDim2.fromOffset(18, 2) or UDim2.fromOffset(2, 2),
+        BackgroundColor3 = Color3.fromRGB(255, 255, 255), BorderSizePixel = 0,
+    }, track)
+    new("UICorner", {CornerRadius = UDim.new(1, 0)}, knob)
+
+    local function refresh()
+        local on = get() and true or false
+        local info = TweenInfo.new(0.12)
+        TweenService:Create(track, info, {BackgroundColor3 = on and C.accent or C.off}):Play()
+        TweenService:Create(knob, info, {
+            Position = on and UDim2.fromOffset(18, 2) or UDim2.fromOffset(2, 2),
+        }):Play()
+    end
+    row.MouseButton1Click:Connect(function()
+        set(not get())
+        refresh()
+    end)
+    table.insert(refreshers, refresh)
+end
+
+local activeSlider = nil
+local function addSlider(parent, name, min, max, step, get, set)
+    local row = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 42), BackgroundTransparency = 1,
+        BorderSizePixel = 0, LayoutOrder = nextOrder(),
+    }, parent)
+    new("TextLabel", {
+        Size = UDim2.new(1, -80, 0, 16), Position = UDim2.fromOffset(12, 4),
+        BackgroundTransparency = 1, Text = name, TextColor3 = C.text,
+        Font = Enum.Font.Gotham, TextSize = 12,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, row)
+    local valLabel = new("TextLabel", {
+        Size = UDim2.fromOffset(60, 16), Position = UDim2.new(1, -72, 0, 4),
+        BackgroundTransparency = 1, TextColor3 = C.accent,
+        Font = Enum.Font.GothamBold, TextSize = 12,
+        TextXAlignment = Enum.TextXAlignment.Right,
+    }, row)
+    local bar = new("Frame", {
+        Size = UDim2.new(1, -24, 0, 4), Position = UDim2.new(0, 12, 1, -12),
+        BackgroundColor3 = C.off, BorderSizePixel = 0,
+    }, row)
+    new("UICorner", {CornerRadius = UDim.new(1, 0)}, bar)
+    local fill = new("Frame", {
+        Size = UDim2.new(math.clamp((get() - min) / (max - min), 0, 1), 0, 1, 0),
+        BackgroundColor3 = C.accent, BorderSizePixel = 0,
+    }, bar)
+    new("UICorner", {CornerRadius = UDim.new(1, 0)}, fill)
+
+    local function fmt(v) return tostring(math.floor(v * 100 + 0.5) / 100) end
+    valLabel.Text = fmt(get())
+
+    local function update(x)
+        local rel = math.clamp((x - bar.AbsolutePosition.X) / math.max(1, bar.AbsoluteSize.X), 0, 1)
+        local v = min + (max - min) * rel
+        v = math.clamp(math.floor(v / step + 0.5) * step, min, max)
+        fill.Size = UDim2.new((v - min) / (max - min), 0, 1, 0)
+        valLabel.Text = fmt(v)
+        set(v)
+    end
+    row.InputBegan:Connect(function(input)
+        if isPointer(input) then
+            activeSlider = update
+            update(input.Position.X)
+        end
+    end)
+end
+
+local function addChoice(parent, name, options, get, set)
+    local row = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 32), BackgroundTransparency = 1,
+        BorderSizePixel = 0, LayoutOrder = nextOrder(),
+    }, parent)
+    new("TextLabel", {
+        Size = UDim2.new(1, -140, 1, 0), Position = UDim2.fromOffset(12, 0),
+        BackgroundTransparency = 1, Text = name, TextColor3 = C.text,
+        Font = Enum.Font.Gotham, TextSize = 12,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, row)
+    local btn = new("TextButton", {
+        Size = UDim2.fromOffset(112, 22), Position = UDim2.new(1, -124, 0.5, -11),
+        BackgroundColor3 = C.panel, BorderSizePixel = 0, Text = tostring(get()),
+        TextColor3 = C.accent, Font = Enum.Font.GothamBold, TextSize = 11,
+        AutoButtonColor = false,
+    }, row)
+    new("UICorner", {CornerRadius = UDim.new(0, 4)}, btn)
+    new("UIStroke", {Color = C.stroke, Thickness = 1}, btn)
+    btn.MouseButton1Click:Connect(function()
+        local idx = 0
+        for i, o in ipairs(options) do if o == get() then idx = i break end end
+        local nextVal = options[(idx % #options) + 1]
+        set(nextVal)
+        btn.Text = tostring(nextVal)
+    end)
+    table.insert(refreshers, function() btn.Text = tostring(get()) end)
+end
+
+local function addButton(parent, text, color, fn)
+    local row = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1,
+        BorderSizePixel = 0, LayoutOrder = nextOrder(),
+    }, parent)
+    local btn = new("TextButton", {
+        Size = UDim2.new(1, -24, 0, 24), Position = UDim2.fromOffset(12, 5),
+        BackgroundColor3 = C.panel, BorderSizePixel = 0, Text = text,
+        TextColor3 = color, Font = Enum.Font.GothamBold, TextSize = 12,
+        AutoButtonColor = false,
+    }, row)
+    new("UICorner", {CornerRadius = UDim.new(0, 4)}, btn)
+    new("UIStroke", {Color = C.stroke, Thickness = 1}, btn)
+    btn.MouseButton1Click:Connect(fn)
+end
+
+local function addInfo(parent, text)
+    new("TextLabel", {
+        Size = UDim2.new(1, -24, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+        Position = UDim2.fromOffset(12, 0), BackgroundTransparency = 1,
+        Text = text, TextColor3 = C.muted, Font = Enum.Font.Gotham, TextSize = 11,
+        TextXAlignment = Enum.TextXAlignment.Left, TextWrapped = true,
+        LayoutOrder = nextOrder(),
+    }, parent)
+end
+
+------------------------------------------------------------------
+-- Isi menu (semua fitur bisa di-ON/OFF di sini)
+------------------------------------------------------------------
+local pMain   = makePage("Main")
+local pAim    = makePage("Aimbot")
+local pESP    = makePage("ESP")
+local pFriend = makePage("Friends")
+local pCam    = makePage("Camera")
+local pSet    = makePage("Settings")
+
+-- MAIN
+local s = addSection(pMain, "Automation")
+addToggle(s, "Aimbot", function() return AIM.Enabled end, function(v) AIM.Enabled = v end)
+addToggle(s, "ESP", function() return ESP.Enabled end, function(v) ESP.Enabled = v end)
+addToggle(s, "Show FOV Circle", function() return AIM.ShowFOV end, function(v) AIM.ShowFOV = v end)
+s = addSection(pMain, "Quick Options")
+addToggle(s, "Sticky Lock", function() return AIM.StickyLock end, function(v) AIM.StickyLock = v end)
+addToggle(s, "Prediction", function() return AIM.Prediction.Enabled end, function(v) AIM.Prediction.Enabled = v end)
+addToggle(s, "Skip Friends (Aimbot)", function() return FR.ExcludeFromAim end, function(v) FR.ExcludeFromAim = v end)
+
+-- AIMBOT
+s = addSection(pAim, "Targets")
+addToggle(s, "Target Players", function() return AIM.TargetPlayers end, function(v) AIM.TargetPlayers = v end)
+addToggle(s, "Target AI / Bots", function() return AIM.TargetAI end, function(v) AIM.TargetAI = v end)
+addChoice(s, "Aim Part", {"Head", "Neck", "Torso", "HumanoidRootPart"},
+    function() return AIM.AimPart end, function(v) AIM.AimPart = v end)
+s = addSection(pAim, "Behavior")
+addToggle(s, "Enable Aimbot", function() return AIM.Enabled end, function(v) AIM.Enabled = v end)
+addToggle(s, "Sticky Lock", function() return AIM.StickyLock end, function(v) AIM.StickyLock = v end)
+addToggle(s, "Prediction", function() return AIM.Prediction.Enabled end, function(v) AIM.Prediction.Enabled = v end)
+s = addSection(pAim, "Tuning")
+addSlider(s, "Aim FOV", 20, 500, 5, function() return AIM.FOV end, function(v) AIM.FOV = v end)
+addSlider(s, "Smoothness", 1, 20, 1, function() return AIM.Smoothness end, function(v) AIM.Smoothness = v end)
+addSlider(s, "Sensitivity", 0.1, 3, 0.1, function() return AIM.Sensitivity end, function(v) AIM.Sensitivity = v end)
+addSlider(s, "Max Aim Distance", 100, 3000, 50, function() return AIM.MaxAimDistance end, function(v) AIM.MaxAimDistance = v end)
+
+-- ESP
+s = addSection(pESP, "Visual")
+addToggle(s, "Enable ESP", function() return ESP.Enabled end, function(v) ESP.Enabled = v end)
+addToggle(s, "Players", function() return ESP.ShowPlayers end, function(v) ESP.ShowPlayers = v end)
+addToggle(s, "AI / Bots", function() return ESP.ShowAI end, function(v) ESP.ShowAI = v end)
+addToggle(s, "Vehicles", function() return ESP.ShowVehicles end, function(v) ESP.ShowVehicles = v end)
+addToggle(s, "Health Bar", function() return ESP.ShowHealth end, function(v) ESP.ShowHealth = v end)
+addToggle(s, "Name + Distance", function() return ESP.ShowText end, function(v) ESP.ShowText = v end)
+addToggle(s, "Hide Dead", function() return ESP.HideDead end, function(v) ESP.HideDead = v end)
+s = addSection(pESP, "Limits")
+addSlider(s, "ESP Max Distance", 100, 5000, 50, function() return ESP.MaxDistance end, function(v) ESP.MaxDistance = v end)
+addSlider(s, "Max Visible", 5, 100, 5, function() return ESP.MaxVisible end, function(v) ESP.MaxVisible = v end)
+addSlider(s, "Text Size", 10, 22, 1, function() return ESP.TextSize end, function(v) ESP.TextSize = v end)
+
+-- FRIENDS
+s = addSection(pFriend, "Friends")
+addToggle(s, "Use Roblox Friends", function() return FR.UseRobloxFriends end, function(v) FR.UseRobloxFriends = v end)
+addToggle(s, "Skip Friends (Aimbot)", function() return FR.ExcludeFromAim end, function(v) FR.ExcludeFromAim = v end)
+addChoice(s, "ESP Mode", {"Color", "Hide", "Normal"}, function() return FR.ESPMode end, function(v) FR.ESPMode = v end)
+addInfo(s, "Tekan [" .. (KEYS.ToggleFriend and KEYS.ToggleFriend.Name or "-") .. "] untuk tambah / hapus friend (player yang di-lock atau paling dekat crosshair).")
+
+-- CAMERA
+s = addSection(pCam, "Camera (POV)")
+addToggle(s, "Override Camera FOV", function() return CAM.OverrideFOV end, function(v) CAM.OverrideFOV = v end)
+addSlider(s, "Camera FOV", 30, 120, 1, function() return CAM.FOV end, function(v) CAM.FOV = v end)
+
+-- SETTINGS
+s = addSection(pSet, "Hotkeys")
+addInfo(s, "Menu: " .. menuKeyName
+    .. "\nAimbot ON/OFF: " .. (KEYS.ToggleAimbot and KEYS.ToggleAimbot.Name or "-")
+    .. "\nESP ON/OFF: " .. (KEYS.ToggleESP and KEYS.ToggleESP.Name or "-")
+    .. "\nUnload: " .. (KEYS.Unload and KEYS.Unload.Name or "-")
+    .. "\nAimbot: tahan klik kanan")
+s = addSection(pSet, "Script")
+addButton(s, "Unload Script", C.danger, function()
+    if ENV.ESPAimbot_Unload then ENV.ESPAimbot_Unload() end
+end)
+
+collapsed = false
+applySide()
+selectTab("Main")
+
+------------------------------------------------------------------
+-- Geser menu lewat title bar + drag slider
+------------------------------------------------------------------
+local draggingMenu, dragStart, dragOrigin = false, nil, nil
+titleBar.InputBegan:Connect(function(input)
+    if isPointer(input) then
+        draggingMenu = true
+        dragStart = input.Position
+        dragOrigin = menu.Position
+    end
+end)
+connect(UserInputService.InputChanged, function(input)
+    if not isMove(input) then return end
+    if draggingMenu then
+        local d = input.Position - dragStart
+        menu.Position = UDim2.new(dragOrigin.X.Scale, dragOrigin.X.Offset + d.X,
+                                  dragOrigin.Y.Scale, dragOrigin.Y.Offset + d.Y)
+    elseif activeSlider then
+        activeSlider(input.Position.X)
+    end
+end)
+connect(UserInputService.InputEnded, function(input)
+    if isPointer(input) then
+        draggingMenu = false
+        activeSlider = nil
+    end
+end)
+
+------------------------------------------------------------------
+-- Tombol kecil "MENU" (untuk buka menu tanpa keyboard / HP)
+------------------------------------------------------------------
+local openBtn = new("TextButton", {
+    Name = "OpenMenu", Size = UDim2.fromOffset(64, 22),
+    AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 6),
+    BackgroundColor3 = C.panel, BorderSizePixel = 0, Text = "MENU",
+    TextColor3 = C.text, Font = Enum.Font.GothamBold, TextSize = 11,
+    AutoButtonColor = false, ZIndex = 50,
+    Visible = (Config.UI.ShowButton == true) and not Config.UI.OpenOnStart,
+}, espGui)
+new("UICorner", {CornerRadius = UDim.new(0, 5)}, openBtn)
+new("UIStroke", {Color = C.stroke, Thickness = 1}, openBtn)
+
+local function toggleMenu()
+    menu.Visible = not menu.Visible
+    openBtn.Visible = (not menu.Visible) and (Config.UI.ShowButton == true)
+    if menu.Visible then
+        for _, f in ipairs(refreshers) do pcall(f) end
+    end
+end
+closeBtn.MouseButton1Click:Connect(toggleMenu)
+openBtn.MouseButton1Click:Connect(toggleMenu)
+
+return toggleMenu
+end
+
+local toggleMenu = function() end
+if Config.UI.Enabled then
+    toggleMenu = buildMenu()
+end
+
+------------------------------------------------------------------
+-- Loop utama + input
+------------------------------------------------------------------
+local lastErr = {}
+local function safe(tag, fn, ...)
+    local ok, err = pcall(fn, ...)
+    if not ok and lastErr[tag] ~= tostring(err) then
+        lastErr[tag] = tostring(err)
+        warn("[ESPAimbot " .. tag .. "] " .. tostring(err))
+    end
+end
+
+dbg("tahap 3: pasang loop")
+if Config.Stage >= 4 then
+connect(RunService.RenderStepped, function(dt)
+    camera = Workspace.CurrentCamera or camera
+
+    if CAM.OverrideFOV then
+        if not camOverridden then origFOV = camera.FieldOfView end
+        camOverridden = true
+        if math.abs(camera.FieldOfView - CAM.FOV) > 0.05 then camera.FieldOfView = CAM.FOV end
+    elseif camOverridden then
+        camera.FieldOfView = origFOV
+        camOverridden = false
+    end
+
+    for _, data in pairs(trackedTargets) do
+        if data.category == "Live" and data.rootPart and data.rootPart.Parent then
+            updateVelocity(data, data.rootPart.Position, dt)
+        end
+    end
+
+    if Config.Stage >= 5 then safe("aim", updateAimbot) end
+    safe("esp", updateESP, refPosition())
+end)
+end
+
+local function unload()
+    for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
+    for target in pairs(trackedTargets) do destroyTarget(target) end
+    if camOverridden then pcall(function() camera.FieldOfView = origFOV end) end
+    pcall(function() espGui:Destroy() end)
+    ENV.ESPAimbot_Unload = nil
+end
+ENV.ESPAimbot_Unload = unload
+
+connect(UserInputService.InputBegan, function(input, gp)
+    if gp then return end
+    if input.KeyCode == KEYS.ToggleMenu then
+        toggleMenu()
+    elseif input.KeyCode == KEYS.ToggleFriend then
+        local locked = stickyTarget and trackedTargets[stickyTarget]
+        local plr = (locked and locked.player) or findCrosshairPlayer()
+        if plr then
+            toggleFriend(plr)
+        else
+            notify("Tidak ada player di dekat crosshair")
+        end
+    elseif input.KeyCode == KEYS.ToggleAimbot then
+        AIM.Enabled = not AIM.Enabled
+        print("[ESPAimbot] Aimbot " .. (AIM.Enabled and "ON" or "OFF"))
+    elseif input.KeyCode == KEYS.ToggleESP then
+        ESP.Enabled = not ESP.Enabled
+        print("[ESPAimbot] ESP " .. (ESP.Enabled and "ON" or "OFF"))
+    elseif input.KeyCode == KEYS.Unload then
+        unload()
+        print("[ESPAimbot] Unloaded")
+    end
+end)
+
+-- Scan folder dijalankan di thread terpisah supaya eksekusi tidak menahan game
+task.spawn(function()
+    scanAndWatch(Config.Folders.Vehicles, "Vehicles")
+    scanAndWatch(Config.Folders.Live, "Live")
+end)
+
+print("[ESPAimbot] Loaded. RightShift = menu | Klik kanan = aim | K = tambah/hapus friend | Insert = aimbot | Home = ESP | End = unload")
+end -- main
+
+task.spawn(function()
+    task.wait(0.5)
+    local ok, err = pcall(main)
+    if not ok then warn("[ESPAimbot] gagal start: " .. tostring(err)) end
+end)
